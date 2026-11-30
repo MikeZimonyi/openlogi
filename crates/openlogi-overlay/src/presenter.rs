@@ -1,12 +1,10 @@
 //! Full-display presenter pointer effects.
 
-use std::sync::Arc;
-
 use chrono::Local;
 use gpui::{
     Bounds, BoxShadow, Context, FillOptions, FillRule, Hsla, InteractiveElement, IntoElement,
     ParentElement, PathBuilder, PathStyle, Render, Size, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, img, point,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point,
     prelude::FluentBuilder as _, px, rgba,
 };
 use openlogi_core::hid::PresenterEffect;
@@ -17,9 +15,11 @@ use crate::platform;
 const DIM: Hsla = openlogi_ui::color::neutral(0.02, 0.62);
 
 #[cfg(target_os = "macos")]
-use gpui::RenderImage;
+use gpui::{RenderImage, img};
 #[cfg(target_os = "macos")]
 use image::{Frame as ImageFrame, RgbaImage};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 
@@ -56,7 +56,7 @@ impl PresenterView {
         #[cfg(target_os = "macos")]
         let (capture_requests, captured_frames) = spawn_capture_worker();
         #[cfg(target_os = "macos")]
-        if matches!(overlay.effect, PresenterEffect::Magnify) {
+        if overlay.pointer_effect() == Some(PresenterEffect::Magnify) {
             platform::request_screen_capture_access();
         }
         Self {
@@ -75,10 +75,12 @@ impl PresenterView {
 
     pub(crate) fn update(&mut self, overlay: PresenterOverlay, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
-        if !matches!(self.overlay.effect, PresenterEffect::Magnify)
-            && matches!(overlay.effect, PresenterEffect::Magnify)
-        {
-            platform::request_screen_capture_access();
+        if overlay.pointer_effect() != self.overlay.pointer_effect() {
+            self.magnifier_frame = None;
+            while self.captured_frames.try_recv().is_ok() {}
+            if overlay.pointer_effect() == Some(PresenterEffect::Magnify) {
+                platform::request_screen_capture_access();
+            }
         }
         self.overlay = overlay;
         cx.notify();
@@ -93,7 +95,7 @@ impl PresenterView {
     #[cfg(target_os = "macos")]
     fn sync_cursor_visibility(&mut self, cursor: Option<&openlogi_hook::CursorPosition>) {
         let cursor_here = cursor.is_some_and(|position| self.contains(position.x, position.y));
-        if self.overlay.cursor_control || !cursor_here {
+        if self.overlay.cursor_control || self.overlay.pointer_effect().is_none() || !cursor_here {
             platform::show_cursor(self.hidden_cursor_display.take());
         } else if self.hidden_cursor_display.is_none()
             && let Some(position) = cursor
@@ -107,7 +109,7 @@ impl PresenterView {
         while let Ok(frame) = self.captured_frames.try_recv() {
             self.magnifier_frame = Some(frame);
         }
-        if !matches!(self.overlay.effect, PresenterEffect::Magnify) {
+        if self.overlay.pointer_effect() != Some(PresenterEffect::Magnify) {
             self.magnifier_frame = None;
             return;
         }
@@ -159,6 +161,17 @@ impl Render for PresenterView {
         #[cfg(target_os = "macos")]
         self.sync_cursor_visibility(cursor.as_ref());
 
+        let root = div().id("presenter-overlay").size_full();
+        if !cursor_here {
+            return root;
+        }
+        let timer = timer_label(&self.overlay);
+        let Some(effect) = self.overlay.pointer_effect() else {
+            return root.when_some(timer, |root, timer| {
+                root.child(timer_badge(timer).right(px(12.0)).top(px(8.0)))
+            });
+        };
+
         let (x, y) = cursor.as_ref().map_or_else(
             || {
                 (
@@ -173,12 +186,12 @@ impl Render for PresenterView {
                 )
             },
         );
-        let base_radius = match self.overlay.effect {
+        let base_radius = match effect {
             PresenterEffect::DigitalLaser => 7.0,
             PresenterEffect::Highlight => f32::from(self.overlay.spotlight_radius),
             PresenterEffect::Magnify => f32::from(self.overlay.magnifier_radius),
         };
-        let radius = if matches!(self.overlay.effect, PresenterEffect::DigitalLaser) {
+        let radius = if matches!(effect, PresenterEffect::DigitalLaser) {
             base_radius * f32::from(self.overlay.effect_size) / 100.0
         } else {
             base_radius
@@ -193,32 +206,15 @@ impl Render for PresenterView {
             ..DIM
         };
         let laser = rgba((self.overlay.effect_color.packed() << 8) | 0xff);
-        let magnifier = rgba((self.overlay.magnifier_color.packed() << 8) | 0xff);
         let laser_hsla: Hsla = laser.into();
-        let magnifier_hsla: Hsla = magnifier.into();
-        let timer = if self.overlay.timer_current_time {
-            Some(Local::now().format("%H:%M:%S").to_string())
-        } else {
-            self.overlay.timer_remaining_ms.map(|millis| {
-                let seconds = millis.div_ceil(1000);
-                let minutes = seconds / 60;
-                let seconds = seconds % 60;
-                format!("{minutes:02}:{seconds:02}")
-            })
-        };
-
-        let root = div().id("presenter-overlay").size_full();
-        if !cursor_here {
-            return root;
-        }
-
-        let root = root.when(
-            matches!(self.overlay.effect, PresenterEffect::Highlight),
-            |root| root.child(highlight_mask(x, y, radius, dim)),
-        );
+        let root = root.when(matches!(effect, PresenterEffect::Highlight), |root| {
+            root.child(highlight_mask(x, y, radius, dim))
+        });
 
         #[cfg(target_os = "macos")]
-        let root = if matches!(self.overlay.effect, PresenterEffect::Magnify) {
+        let root = if matches!(effect, PresenterEffect::Magnify) {
+            let magnifier = rgba((self.overlay.magnifier_color.packed() << 8) | 0xff);
+            let magnifier_hsla: Hsla = magnifier.into();
             // Keep the lens and the pixels it contains in the same capture
             // sample. Moving a stale frame to the newest cursor position is
             // what produced the bright tearing seen during fast motion.
@@ -255,59 +251,73 @@ impl Render for PresenterView {
             root
         };
 
-        let root = root.when(
-            matches!(self.overlay.effect, PresenterEffect::DigitalLaser),
-            |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .left(px(x - radius))
-                        .top(px(y - radius))
-                        .size(px(radius * 2.0))
-                        .rounded_full()
-                        .bg(laser)
-                        .shadow(vec![
-                            BoxShadow {
-                                color: Hsla {
-                                    a: 0.78,
-                                    ..laser_hsla
-                                },
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(radius * 1.8),
-                                spread_radius: px(radius * 0.75),
-                                inset: false,
-                            },
-                            BoxShadow {
-                                color: Hsla {
-                                    a: 0.34,
-                                    ..laser_hsla
-                                },
-                                offset: point(px(0.0), px(0.0)),
-                                blur_radius: px(radius * 3.5),
-                                spread_radius: px(radius * 1.4),
-                                inset: false,
-                            },
-                        ]),
-                )
-            },
-        );
-
-        root.when_some(timer, |root, timer| {
+        let root = root.when(matches!(effect, PresenterEffect::DigitalLaser), |root| {
             root.child(
                 div()
                     .absolute()
+                    .left(px(x - radius))
+                    .top(px(y - radius))
+                    .size(px(radius * 2.0))
+                    .rounded_full()
+                    .bg(laser)
+                    .shadow(vec![
+                        BoxShadow {
+                            color: Hsla {
+                                a: 0.78,
+                                ..laser_hsla
+                            },
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(radius * 1.8),
+                            spread_radius: px(radius * 0.75),
+                            inset: false,
+                        },
+                        BoxShadow {
+                            color: Hsla {
+                                a: 0.34,
+                                ..laser_hsla
+                            },
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(radius * 3.5),
+                            spread_radius: px(radius * 1.4),
+                            inset: false,
+                        },
+                    ]),
+            )
+        });
+
+        root.when_some(timer, |root, timer| {
+            root.child(
+                timer_badge(timer)
                     .left(px((x + radius + 12.0).min(f32::from(viewport.width) - 76.0)))
-                    .top(px((y - 18.0).max(8.0)))
-                    .px_3()
-                    .py_1()
-                    .rounded_lg()
-                    .bg(rgba(0x1414_14d9))
-                    .text_lg()
-                    .text_color(gpui::white())
-                    .child(timer),
+                    .top(px((y - 18.0).max(8.0))),
             )
         })
     }
+}
+
+fn timer_label(overlay: &PresenterOverlay) -> Option<String> {
+    if overlay.timer_current_time {
+        Some(Local::now().format("%H:%M:%S").to_string())
+    } else {
+        overlay.timer_remaining_ms.map(|millis| {
+            let seconds = millis.div_ceil(1000);
+            let minutes = seconds / 60;
+            let seconds = seconds % 60;
+            format!("{minutes:02}:{seconds:02}")
+        })
+    }
+}
+
+fn timer_badge(label: String) -> gpui::Div {
+    div()
+        .absolute()
+        .px_3()
+        .py_1()
+        .rounded_lg()
+        .bg(rgba(0x1414_14d9))
+        .text_lg()
+        .text_color(gpui::white())
+        .child(label)
 }
 
 fn highlight_mask(x: f32, y: f32, radius: f32, color: Hsla) -> impl IntoElement {

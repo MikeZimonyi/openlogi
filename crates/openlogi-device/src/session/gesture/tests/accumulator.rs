@@ -882,7 +882,6 @@ fn original_spotlight_hold_controls_use_the_traced_virtual_cids() {
         presenter_hold_cid(ButtonId::PresenterBackHold),
         Some(0x00dc)
     );
-    assert!(presenter_button_needs_raw_xy(ButtonId::PresenterCursor));
     assert!(presenter_button_needs_raw_xy(ButtonId::PresenterNextHold));
     assert!(presenter_button_needs_raw_xy(ButtonId::PresenterBackHold));
     assert!(!presenter_button_needs_raw_xy(ButtonId::PresenterNext));

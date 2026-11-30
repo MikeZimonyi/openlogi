@@ -196,7 +196,8 @@ pub use succession::Identity;
 ///      and `ActionRingIcon::{Channel1, Channel2, Channel3}` appended after
 ///      them — a device's move to another Easy-Switch channel, bound to a
 ///      button or an Actions Ring slot.
-/// v47: retained Spotlight settings, controls, speed and overlay state.
+/// v47: retained Spotlight settings, controls, speed and overlay state,
+///      including timer-only overlay updates.
 pub const PROTOCOL_VERSION: u32 = 47;
 
 /// Environment variable through which the agent hands a supervised helper the
@@ -882,6 +883,20 @@ pub struct PresenterOverlay {
     pub magnifier_radius: u16,
     /// Magnification percentage.
     pub magnification: u16,
+    /// Show the timer without rendering a pointer effect.
+    pub timer_only: bool,
+}
+
+impl PresenterOverlay {
+    /// The visible pointer effect, if this overlay has one.
+    #[must_use]
+    pub const fn pointer_effect(&self) -> Option<PresenterEffect> {
+        if self.timer_only {
+            None
+        } else {
+            Some(self.effect)
+        }
+    }
 }
 
 /// Level-triggered presenter overlay state.

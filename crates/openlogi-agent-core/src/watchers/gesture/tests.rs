@@ -1038,3 +1038,77 @@ async fn a_pointer_only_plan_refresh_keeps_a_held_gesture() {
     scroll.shutdown();
     actions.shutdown();
 }
+
+#[tokio::test]
+async fn presenter_hold_is_bound_to_the_capture_session() {
+    use crate::runtime::scroll::{ScrollPreferences, ScrollRuntime};
+    use openlogi_core::hid::PresenterEffect;
+
+    let (_signal, device_io) = openlogi_hid::device_io_channel();
+    let (ring, _ring_rx) = mpsc::unbounded_channel();
+    let mut actions = crate::runtime::ActionRuntime::new(
+        Arc::default(),
+        Arc::default(),
+        DeviceAccess {
+            channel: CaptureChannelSlot::default(),
+            registry: openlogi_hid::ChannelRegistry::default(),
+            receiver_access: ReceiverAccess::default(),
+            device_io,
+            transport_turns: crate::hardware::TransportTurns::default(),
+        },
+        ring,
+        watch::channel(Arc::new(CapturePublication::default())).1,
+    )
+    .unwrap();
+    let mut scroll = ScrollRuntime::spawn(Arc::new(ScrollPreferences::new(
+        false,
+        VerticalScrollSensitivity::default(),
+    )))
+    .unwrap();
+    let presenter = actions.dispatcher().presenter();
+    let mut dispatcher = InputDispatcher::new(GestureOutputs::new(
+        actions.dispatcher(),
+        scroll.input(),
+        Arc::default(),
+    ));
+    let plan = plan().dispatch;
+    let previous = session_id(7);
+    let replacement = session_id(8);
+    let down = CapturedInput::ButtonDown(ButtonId::PresenterCursor);
+    let up = CapturedInput::ButtonUp(ButtonId::PresenterCursor);
+
+    dispatcher.dispatch(&previous, &plan, down);
+    assert!(presenter.observe(0).await.overlay.is_some());
+    dispatcher.dispatch(&previous, &plan, CapturedInput::Interrupted);
+    assert!(presenter.observe(0).await.overlay.is_none());
+
+    dispatcher.dispatch(&replacement, &plan, down);
+    dispatcher.dispatch(&previous, &plan, up);
+    dispatcher.cancel_session(&previous);
+    let overlay = presenter.observe(0).await.overlay.unwrap();
+    assert_eq!(overlay.effect, PresenterEffect::Highlight);
+
+    dispatcher.dispatch(
+        &replacement,
+        &plan,
+        CapturedInput::ButtonDown(ButtonId::PresenterNext),
+    );
+    assert_eq!(
+        presenter.observe(0).await.overlay.unwrap().effect,
+        PresenterEffect::Magnify
+    );
+    dispatcher.dispatch(
+        &replacement,
+        &plan,
+        CapturedInput::ButtonDown(ButtonId::PresenterBack),
+    );
+    assert_eq!(
+        presenter.observe(0).await.overlay.unwrap().effect,
+        PresenterEffect::Highlight
+    );
+    dispatcher.dispatch(&replacement, &plan, up);
+    assert!(presenter.observe(0).await.overlay.is_none());
+
+    scroll.shutdown();
+    actions.shutdown();
+}

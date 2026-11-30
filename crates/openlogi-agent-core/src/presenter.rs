@@ -1,13 +1,16 @@
 //! Host-side runtime for Logitech Spotlight visual effects and timer state.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use openlogi_core::hid::{PresenterEffect, PresenterSettings, PresenterTimerMode};
 use openlogi_hid::DeviceRoute;
 use openlogi_ipc::{Generation, OBSERVE_HOLD, PresenterObservation, PresenterOverlay};
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 use tracing::debug;
+
+use crate::runtime::HidppSessionId;
 
 /// One firmware vibration request.
 #[derive(Clone, Debug)]
@@ -18,18 +21,33 @@ pub struct PresenterHapticRequest {
     pub intensity: u8,
 }
 
-#[derive(Clone)]
+enum PointerState {
+    Held(HidppSessionId),
+    Frozen(HidppSessionId, (i32, i32)),
+}
+
+#[derive(Clone, Copy)]
+enum TimerKind {
+    Countdown {
+        deadline: Instant,
+        warning_at: Option<Instant>,
+    },
+    Clock,
+}
+
+enum TimerState {
+    Running { id: Generation, kind: TimerKind },
+    Finished,
+}
+
 struct RuntimeState {
     generation: Generation,
     configured: PresenterSettings,
     selected_effect: PresenterEffect,
     active_route: Option<DeviceRoute>,
     effect: Option<PresenterEffect>,
-    timer_deadline: Option<Instant>,
-    timer_current_time: bool,
-    timer_started: bool,
-    frozen_position: Option<(i32, i32)>,
-    pointer_held: bool,
+    timer: Option<TimerState>,
+    pointer: Option<PointerState>,
 }
 
 /// Shared host-rendered Spotlight state.
@@ -50,11 +68,8 @@ impl Default for PresenterManager {
                 configured,
                 active_route: None,
                 effect: None,
-                timer_deadline: None,
-                timer_current_time: false,
-                timer_started: false,
-                frozen_position: None,
-                pointer_held: false,
+                timer: None,
+                pointer: None,
             })),
             changed: Arc::new(Notify::new()),
             haptic_sender: Arc::new(Mutex::new(None)),
@@ -91,11 +106,16 @@ impl PresenterManager {
             return;
         }
         let configured_effect_changed = state.configured.effect != settings.effect;
+        let was_visible =
+            state.effect.is_some() || matches!(state.timer, Some(TimerState::Running { .. }));
+        if matches!(settings.timer_mode, PresenterTimerMode::Off) {
+            state.timer = None;
+        }
         state.configured = settings;
         if configured_effect_changed || !state.configured.effect_enabled(state.selected_effect) {
             state.selected_effect = configured_effect(&state.configured);
         }
-        if state.effect.is_some() || state.timer_started {
+        if was_visible {
             bump_locked(&mut state);
             drop(state);
             self.changed.notify_waiters();
@@ -133,10 +153,10 @@ impl PresenterManager {
         self.lock().configured.recenter_pointer
     }
 
-    /// Whether the top pointer button is currently held.
+    /// Whether this capture session owns the current top-button hold.
     #[must_use]
-    pub fn pointer_is_held(&self) -> bool {
-        self.lock().pointer_held
+    pub(crate) fn pointer_is_held(&self, session: &HidppSessionId) -> bool {
+        matches!(&self.lock().pointer, Some(PointerState::Held(owner)) if owner == session)
     }
 
     /// Show the currently configured effect as an ordinary action.
@@ -150,42 +170,52 @@ impl PresenterManager {
     /// Double-click cycling arrives separately as the firmware's
     /// `SWITCH_HIGHLIGHTING` task; keeping press and cycle separate prevents
     /// one physical double-click from advancing twice.
-    pub fn pointer_pressed(&self) {
+    pub(crate) fn pointer_pressed(&self, session: &HidppSessionId) {
         let mut state = self.lock();
         // Freeze is a two-state interaction: the first release pins the
         // effect, and the next top-button press dismisses it. Without this
         // escape path a frozen overlay could only be cleared by quitting the
         // app or invoking a separately bound action.
-        if state.frozen_position.is_some() && state.effect.is_some() {
+        if matches!(&state.pointer, Some(PointerState::Frozen(owner, _)) if owner == session) {
             state.effect = None;
-            state.frozen_position = None;
-            state.pointer_held = false;
-            bump_locked(&mut state);
-            drop(state);
-            self.changed.notify_waiters();
-            return;
+            state.pointer = None;
+        } else {
+            state.pointer = Some(PointerState::Held(session.clone()));
+            state.effect = Some(state.selected_effect);
         }
-        state.pointer_held = true;
-        state.frozen_position = None;
-        state.effect = Some(state.selected_effect);
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
     }
 
     /// Handle the top-button release edge.
-    pub fn pointer_released(&self, cursor: Option<(f64, f64)>) {
+    pub(crate) fn pointer_released(&self, session: &HidppSessionId, cursor: Option<(f64, f64)>) {
         let mut state = self.lock();
-        if !state.pointer_held {
+        if !matches!(&state.pointer, Some(PointerState::Held(owner)) if owner == session) {
             return;
         }
-        state.pointer_held = false;
-        if state.configured.freeze_effect {
-            state.frozen_position = cursor.and_then(rounded_position);
+        if state.configured.freeze_effect
+            && let Some(position) = cursor.and_then(rounded_position)
+        {
+            state.pointer = Some(PointerState::Frozen(session.clone(), position));
         } else {
             state.effect = None;
-            state.frozen_position = None;
+            state.pointer = None;
         }
+        bump_locked(&mut state);
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    /// Dismiss this session's visual on interruption without freezing it.
+    pub(crate) fn cancel_pointer(&self, session: &HidppSessionId) {
+        let mut state = self.lock();
+        if !matches!(&state.pointer, Some(PointerState::Held(owner) | PointerState::Frozen(owner, _)) if owner == session)
+        {
+            return;
+        }
+        state.effect = None;
+        state.pointer = None;
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
@@ -204,80 +234,81 @@ impl PresenterManager {
     fn cycle(&self, direction: CycleDirection) {
         let mut state = self.lock();
         cycle_locked(&mut state, direction);
-        state.frozen_position = None;
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
     }
 
     /// Start the timer on the first slide-navigation press. Later presses do
-    /// not reset the configured presentation duration.
+    /// not restart the countdown, even after it expires.
     pub fn start_configured_timer_once(&self) {
-        if self.lock().timer_started {
-            return;
-        }
-        self.start_configured_timer();
+        self.start_configured_timer_with(TimerStart::FirstNavigation);
     }
 
     /// Start or restart the configured presentation timer.
     pub fn start_configured_timer(&self) {
-        let state = self.lock();
-        let effect = state.selected_effect;
-        let seconds = state.configured.timer_seconds;
-        let mode = state.configured.timer_mode;
-        drop(state);
-        match mode {
-            PresenterTimerMode::Countdown if seconds > 0 => self.start_timer(effect, seconds),
-            PresenterTimerMode::Off | PresenterTimerMode::Countdown => {}
-            PresenterTimerMode::CurrentTime => self.start_current_time(effect),
-        }
+        self.start_configured_timer_with(TimerStart::Explicit);
     }
 
-    /// Start a countdown while showing `effect`.
-    pub fn start_timer(&self, effect: PresenterEffect, seconds: u16) {
-        if seconds == 0 {
-            return;
-        }
-        let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
-        self.set_timed_state(effect, Some(deadline), false);
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let mut warning_sent = false;
-            loop {
-                let Some(remaining) = manager.remaining() else {
-                    return;
-                };
-                if remaining.is_zero() {
-                    let request = manager.timer_haptic_request();
-                    manager.stop_timer();
-                    if let Some(request) = request {
-                        manager.emit_haptic(request);
-                    }
-                    return;
-                }
-                if !warning_sent && remaining <= Duration::from_mins(5) && seconds > 5 * 60 {
-                    if let Some(request) = manager.timer_haptic_request() {
-                        manager.emit_haptic(request);
-                    }
-                    warning_sent = true;
-                }
-                tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
-                manager.bump();
+    fn start_configured_timer_with(&self, start: TimerStart) {
+        let (id, kind, haptic) = {
+            let mut state = self.lock();
+            if matches!(start, TimerStart::FirstNavigation) && state.timer.is_some() {
+                return;
             }
-        });
-    }
-
-    /// Show the configured effect with a live local wall-clock label.
-    pub fn start_current_time(&self, effect: PresenterEffect) {
-        self.set_timed_state(effect, None, true);
+            let kind = match state.configured.timer_mode {
+                PresenterTimerMode::Countdown if state.configured.timer_seconds > 0 => {
+                    let duration = Duration::from_secs(u64::from(state.configured.timer_seconds));
+                    let deadline = Instant::now() + duration;
+                    let warning = Duration::from_mins(5);
+                    TimerKind::Countdown {
+                        deadline,
+                        warning_at: (duration > warning).then(|| deadline - warning),
+                    }
+                }
+                PresenterTimerMode::CurrentTime => TimerKind::Clock,
+                PresenterTimerMode::Off | PresenterTimerMode::Countdown => return,
+            };
+            let haptic = state.active_route.clone().and_then(|route| {
+                (state.configured.haptic_alerts && state.configured.vibration_intensity > 0)
+                    .then_some(PresenterHapticRequest {
+                        route,
+                        intensity: state.configured.vibration_intensity,
+                    })
+            });
+            bump_locked(&mut state);
+            let id = state.generation;
+            state.timer = Some(TimerState::Running { id, kind });
+            (id, kind, haptic)
+        };
+        self.changed.notify_waiters();
         let manager = self.clone();
         tokio::spawn(async move {
+            let mut next_warning = match kind {
+                TimerKind::Countdown { warning_at, .. } => warning_at,
+                TimerKind::Clock => None,
+            };
             loop {
-                if !manager.current_time_active() {
+                let now = Instant::now();
+                let (wake, expired) = match kind {
+                    TimerKind::Countdown { deadline, .. } => (
+                        deadline
+                            .min(now + Duration::from_millis(250))
+                            .min(next_warning.unwrap_or(deadline)),
+                        now >= deadline,
+                    ),
+                    TimerKind::Clock => (now + Duration::from_secs(1), false),
+                };
+                let warn = !expired && next_warning.is_some_and(|at| now >= at);
+                let request = haptic.as_ref().filter(|_| expired || warn);
+                if !manager.timer_tick(id, expired, request) {
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                manager.bump();
+                if warn {
+                    next_warning = None;
+                    continue;
+                }
+                tokio::time::sleep_until(wake).await;
             }
         });
     }
@@ -286,11 +317,8 @@ impl PresenterManager {
     pub fn clear(&self) {
         let mut state = self.lock();
         state.effect = None;
-        state.timer_deadline = None;
-        state.timer_current_time = false;
-        state.timer_started = false;
-        state.frozen_position = None;
-        state.pointer_held = false;
+        state.timer = None;
+        state.pointer = None;
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
@@ -317,29 +345,39 @@ impl PresenterManager {
     fn snapshot(&self) -> PresenterObservation {
         let state = self.lock();
         let settings = state.configured;
+        let timer = match &state.timer {
+            Some(TimerState::Running { kind, .. }) => Some(*kind),
+            None | Some(TimerState::Finished) => None,
+        };
         PresenterObservation {
             generation: state.generation,
-            overlay: state.effect.map(|effect| PresenterOverlay {
-                effect,
-                timer_remaining_ms: state.timer_deadline.map(|deadline| {
-                    u32::try_from(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis()
-                            .min(u128::from(u32::MAX)),
-                    )
-                    .unwrap_or(u32::MAX)
-                }),
-                timer_current_time: state.timer_current_time,
+            overlay: (state.effect.is_some() || timer.is_some()).then(|| PresenterOverlay {
+                effect: state.effect.unwrap_or(state.selected_effect),
+                timer_remaining_ms: match timer {
+                    Some(TimerKind::Countdown { deadline, .. }) => Some(
+                        u32::try_from(
+                            deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_millis(),
+                        )
+                        .unwrap_or(u32::MAX),
+                    ),
+                    _ => None,
+                },
+                timer_current_time: matches!(timer, Some(TimerKind::Clock)),
                 effect_size: settings.effect_size,
                 effect_contrast: settings.effect_contrast,
                 effect_color: settings.effect_color,
                 magnifier_color: settings.magnifier_color,
-                frozen_position: state.frozen_position,
+                frozen_position: match &state.pointer {
+                    Some(PointerState::Frozen(_, position)) => Some(*position),
+                    _ => None,
+                },
                 cursor_control: settings.cursor_control,
                 spotlight_radius: settings.spotlight_radius,
                 magnifier_radius: settings.magnifier_radius,
                 magnification: settings.normalized_magnification(),
+                timer_only: state.effect.is_none(),
             }),
         }
     }
@@ -347,72 +385,36 @@ impl PresenterManager {
     fn set_effect(&self, effect: Option<PresenterEffect>) {
         let mut state = self.lock();
         state.effect = effect;
-        state.frozen_position = None;
+        if matches!(state.pointer, Some(PointerState::Frozen(..))) {
+            state.pointer = None;
+        }
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
     }
 
-    fn set_timed_state(
+    /// Publish a tick only for the timer that still owns the state. The
+    /// identity check and the alert enqueue are one transition.
+    fn timer_tick(
         &self,
-        effect: PresenterEffect,
-        timer_deadline: Option<Instant>,
-        timer_current_time: bool,
-    ) {
+        id: Generation,
+        expired: bool,
+        request: Option<&PresenterHapticRequest>,
+    ) -> bool {
         let mut state = self.lock();
-        state.effect = Some(effect);
-        state.timer_deadline = timer_deadline;
-        state.timer_current_time = timer_current_time;
-        state.timer_started = true;
-        state.frozen_position = None;
-        bump_locked(&mut state);
-        drop(state);
-        self.changed.notify_waiters();
-    }
-
-    fn stop_timer(&self) {
-        let mut state = self.lock();
-        state.effect = None;
-        state.timer_deadline = None;
-        state.timer_current_time = false;
-        state.timer_started = false;
-        state.frozen_position = None;
-        bump_locked(&mut state);
-        drop(state);
-        self.changed.notify_waiters();
-    }
-
-    fn remaining(&self) -> Option<Duration> {
-        self.lock()
-            .timer_deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-    }
-
-    fn bump(&self) {
-        let mut state = self.lock();
-        if !state.timer_started {
-            return;
+        if !matches!(state.timer, Some(TimerState::Running { id: current, .. }) if current == id) {
+            return false;
+        }
+        if let Some(request) = request {
+            self.emit_haptic(request.clone());
+        }
+        if expired {
+            state.timer = Some(TimerState::Finished);
         }
         bump_locked(&mut state);
         drop(state);
         self.changed.notify_waiters();
-        debug!("presenter timer tick");
-    }
-
-    fn current_time_active(&self) -> bool {
-        let state = self.lock();
-        state.timer_started && state.timer_current_time
-    }
-
-    fn timer_haptic_request(&self) -> Option<PresenterHapticRequest> {
-        let state = self.lock();
-        if !state.configured.haptic_alerts || state.configured.vibration_intensity == 0 {
-            return None;
-        }
-        Some(PresenterHapticRequest {
-            route: state.active_route.clone()?,
-            intensity: state.configured.vibration_intensity,
-        })
+        !expired
     }
 
     fn emit_haptic(&self, request: PresenterHapticRequest) {
@@ -429,6 +431,12 @@ impl PresenterManager {
     fn lock(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+#[derive(Clone, Copy)]
+enum TimerStart {
+    FirstNavigation,
+    Explicit,
 }
 
 #[derive(Clone, Copy)]
@@ -493,34 +501,39 @@ fn cycle_locked(state: &mut RuntimeState, direction: CycleDirection) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{CycleDirection, PresenterManager, cycle_locked};
+    use crate::runtime::HidppSessionId;
     use openlogi_core::hid::{PresenterEffect, PresenterSettings};
     use openlogi_hid::DeviceRoute;
     use tokio::sync::mpsc;
 
     fn active(manager: &PresenterManager) -> Option<PresenterEffect> {
-        manager.snapshot().overlay.map(|overlay| overlay.effect)
+        manager.snapshot().overlay?.pointer_effect()
     }
 
     #[test]
     fn press_is_momentary_by_default() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
-        manager.pointer_pressed();
+        manager.pointer_pressed(&session);
         assert_eq!(active(&manager), Some(PresenterEffect::Highlight));
-        manager.pointer_released(Some((10.0, 20.0)));
+        manager.pointer_released(&session, Some((10.0, 20.0)));
         assert_eq!(active(&manager), None);
     }
 
     #[test]
     fn freeze_is_explicit() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
         let settings = PresenterSettings {
             freeze_effect: true,
             ..PresenterSettings::default()
         };
         manager.set_configured_settings(settings);
-        manager.pointer_pressed();
-        manager.pointer_released(Some((10.0, 20.0)));
+        manager.pointer_pressed(&session);
+        manager.pointer_released(&session, Some((10.0, 20.0)));
         let overlay = manager.snapshot().overlay;
         assert_eq!(
             overlay.map(|value| value.frozen_position),
@@ -529,35 +542,125 @@ mod tests {
     }
 
     #[test]
-    fn pressing_pointer_again_dismisses_a_frozen_effect() {
+    fn freeze_without_a_cursor_dismisses_the_momentary_effect() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
         manager.set_configured_settings(PresenterSettings {
             freeze_effect: true,
             ..PresenterSettings::default()
         });
-        manager.pointer_pressed();
-        manager.pointer_released(Some((10.0, 20.0)));
+        manager.pointer_pressed(&session);
+        manager.pointer_released(&session, None);
+        assert_eq!(active(&manager), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restarting_the_timer_leaves_only_one_five_minute_alert() {
+        let manager = PresenterManager::default();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        manager.set_haptic_sender(sender);
+        let route = DeviceRoute::Direct {
+            vendor_id: 0x046d,
+            product_id: 0xb503,
+        };
+        manager.set_active_route(route.clone());
+        manager.set_configured_settings(PresenterSettings {
+            timer_seconds: 301,
+            haptic_alerts: true,
+            ..PresenterSettings::default()
+        });
+
+        manager.start_configured_timer();
+        tokio::task::yield_now().await;
+        manager.start_configured_timer();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(receiver.try_recv().unwrap().route, route);
+        assert!(
+            receiver.try_recv().is_err(),
+            "only the current timer may warn"
+        );
+
+        manager.set_active_route(DeviceRoute::Unifying {
+            receiver_uid: "receiver-b".to_owned(),
+            slot: 1,
+        });
+        tokio::time::advance(Duration::from_mins(5)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(receiver.try_recv().unwrap().route, route);
+        manager.start_configured_timer_once();
+        assert!(manager.snapshot().overlay.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_presenter_countdown_and_pointer_hold_end_independently() {
+        let manager = PresenterManager::default();
+        let session = HidppSessionId::new("presenter-a");
+        let mut settings = PresenterSettings {
+            timer_seconds: 30,
+            ..PresenterSettings::default()
+        };
+        manager.set_configured_settings(settings);
+        manager.start_configured_timer_once();
+        let timer = manager.snapshot().overlay.unwrap();
+        assert_eq!(timer.pointer_effect(), None);
+        assert_eq!(timer.timer_remaining_ms, Some(30_000));
+
+        manager.pointer_pressed(&session);
+        assert_eq!(active(&manager), Some(PresenterEffect::Highlight));
+        manager.pointer_released(&session, None);
+        assert_eq!(manager.snapshot().overlay.unwrap().pointer_effect(), None);
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        manager.start_configured_timer_once();
+        assert_eq!(
+            manager.snapshot().overlay.unwrap().timer_remaining_ms,
+            Some(20_000)
+        );
+        manager.pointer_pressed(&session);
+        settings.select_timer_mode(openlogi_core::hid::PresenterTimerMode::Off);
+        manager.set_configured_settings(settings);
+        let pointer = manager.snapshot().overlay.unwrap();
+        assert_eq!(pointer.timer_remaining_ms, None);
+        assert_eq!(pointer.pointer_effect(), Some(PresenterEffect::Highlight));
+        manager.pointer_released(&session, None);
+        assert!(manager.snapshot().overlay.is_none());
+    }
+
+    #[test]
+    fn pressing_pointer_again_dismisses_a_frozen_effect() {
+        let session = HidppSessionId::new("presenter-a");
+        let manager = PresenterManager::default();
+        manager.set_configured_settings(PresenterSettings {
+            freeze_effect: true,
+            ..PresenterSettings::default()
+        });
+        manager.pointer_pressed(&session);
+        manager.pointer_released(&session, Some((10.0, 20.0)));
         assert!(active(&manager).is_some());
 
-        manager.pointer_pressed();
-        manager.pointer_released(Some((10.0, 20.0)));
+        manager.pointer_pressed(&session);
+        manager.pointer_released(&session, Some((10.0, 20.0)));
         assert_eq!(active(&manager), None);
     }
 
     #[test]
     fn firmware_double_click_task_advances_after_the_first_release() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
-        manager.pointer_pressed();
-        manager.pointer_released(None);
+        manager.pointer_pressed(&session);
+        manager.pointer_released(&session, None);
         manager.cycle_forward();
 
         assert_eq!(active(&manager), None);
-        manager.pointer_pressed();
+        manager.pointer_pressed(&session);
         assert_eq!(active(&manager), Some(PresenterEffect::Magnify));
     }
 
     #[test]
     fn cycled_effect_survives_the_next_config_refresh_and_press() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
         let mut settings = PresenterSettings::default();
         manager.set_configured_settings(settings);
@@ -566,20 +669,21 @@ mod tests {
 
         settings.magnifier_radius += 1;
         manager.set_configured_settings(settings);
-        manager.pointer_pressed();
+        manager.pointer_pressed(&session);
 
         assert_eq!(active(&manager), Some(PresenterEffect::Magnify));
     }
 
     #[test]
     fn explicit_default_effect_change_replaces_the_runtime_selection() {
+        let session = HidppSessionId::new("presenter-a");
         let manager = PresenterManager::default();
         manager.cycle_forward();
         manager.set_configured_settings(PresenterSettings {
             effect: PresenterEffect::DigitalLaser,
             ..PresenterSettings::default()
         });
-        manager.pointer_pressed();
+        manager.pointer_pressed(&session);
 
         assert_eq!(active(&manager), Some(PresenterEffect::DigitalLaser));
     }

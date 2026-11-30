@@ -8,6 +8,149 @@ use openlogi_core::hid::ProfileIndex;
 use std::sync::Mutex;
 
 #[tokio::test]
+async fn spotlight_pointer_can_arm_without_raw_xy_on_both_transports() {
+    const CID: [u8; 2] = 0x00d8u16.to_be_bytes();
+    let task = reprog_controls::task_ids::SW_CUSTOM_HIGHLIGHT
+        .0
+        .to_be_bytes();
+    for (slot, route) in [
+        (
+            0xff,
+            DeviceRoute::Direct {
+                vendor_id: 0x046d,
+                product_id: 0xb503,
+            },
+        ),
+        (
+            1,
+            DeviceRoute::Unifying {
+                receiver_uid: "receiver-a".to_owned(),
+                slot: 1,
+            },
+        ),
+    ] {
+        let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(move |request| {
+            assert_eq!(request[1], slot);
+            let mut response = vec![0; 20];
+            response[..4].copy_from_slice(&request[..4]);
+            response[0] = 0x11;
+            match (request[2], request[3] >> 4) {
+                (0, 1) => response[4] = 4,
+                (0, 0) if request[4..6] == [0x1b, 0x04] => response[4] = 2,
+                (0, 0) | (2, 3) => {}
+                (2, 0) => response[4] = 1,
+                (2, 1) => {
+                    response[4..6].copy_from_slice(&CID);
+                    response[6..8].copy_from_slice(&task);
+                    response[8] = 0x20;
+                }
+                (2, 2) => response[4..6].copy_from_slice(&CID),
+                _ => panic!("unexpected capture request: {request:02x?}"),
+            }
+            Some(response)
+        });
+        let channel = scripted_channel(raw).await;
+        let device = Device::new(channel.clone(), slot).await.unwrap();
+        let spec = CaptureSpec {
+            divert_presenter_buttons: vec![ButtonId::PresenterCursor],
+            ..CaptureSpec::default()
+        };
+        let mut armed = ArmedControls::default();
+        arm_controls_into(&device, &channel, slot, &spec, &mut armed)
+            .await
+            .unwrap();
+        assert_eq!(armed.button_cids, [(0x00d8, ButtonId::PresenterCursor)]);
+
+        let capture = GestureCapture::new(armed);
+        let (sink, mut inputs) = mpsc::unbounded_channel();
+        let handler = capture.report_handler(slot, sink);
+        for (cids, edge) in [
+            (CID, CapturedInput::ButtonDown(ButtonId::PresenterCursor)),
+            ([0; 2], CapturedInput::ButtonUp(ButtonId::PresenterCursor)),
+        ] {
+            let mut report = [0; 19];
+            report[..3].copy_from_slice(&[slot, 2, 0]);
+            report[3..5].copy_from_slice(&cids);
+            handler(&v20::Message::from(hidpp::channel::HidppMessage::Long(
+                report,
+            )));
+            assert_eq!(inputs.try_recv(), Ok(edge));
+        }
+
+        let registry = ChannelRegistry::default();
+        registry.replace_node(
+            NodeId::from("presenter-node".to_owned()),
+            [route.clone()],
+            channel.clone(),
+        );
+        let shared = registry.lookup(&route).unwrap();
+        let restore = capture.into_pending(&shared).unwrap();
+        assert!(matches!(
+            restore.allow_current_channel().retry(&registry).await,
+            CaptureSessionOutcome::Restored
+        ));
+        let flags: Vec<_> = handle
+            .written_reports()
+            .into_iter()
+            .filter(|report| report[2] == 2 && report[3] >> 4 == 3)
+            .map(|report| report[6])
+            .collect();
+        assert_eq!(flags, [0x23, 0x22]);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_spotlight_hold_arm_rolls_back_but_explicit_rejection_does_not() {
+    for (error, expected_flags) in [(2, &[0x33][..]), (0xfe, &[0x33, 0x22][..])] {
+        let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(move |request| {
+            let mut response = vec![0; 20];
+            response[..4].copy_from_slice(&request[..4]);
+            response[0] = 0x11;
+            match (request[2], request[3] >> 4) {
+                (0, 1) => response[4] = 4,
+                (0, 0) if request[4..6] == [0x1b, 0x04] => response[4] = 2,
+                (0 | 2, 0) | (2, 3) if request[6] != 0x33 => {}
+                (2, 3) => return Some(feature_error(request, error)),
+                _ => panic!("unexpected capture request: {request:02x?}"),
+            }
+            Some(response)
+        });
+        let channel = scripted_channel(raw).await;
+        let route = DeviceRoute::Direct {
+            vendor_id: 0x046d,
+            product_id: 0xb503,
+        };
+        let registry = ChannelRegistry::default();
+        registry.replace_node(
+            NodeId::from("presenter-node".to_owned()),
+            [route.clone()],
+            channel,
+        );
+        let shared = registry.lookup(&route).unwrap();
+        let spec = CaptureSpec {
+            divert_presenter_buttons: vec![ButtonId::PresenterNextHold],
+            ..CaptureSpec::default()
+        };
+        let result = arm_controls(&shared, &spec, &registry).await;
+        if error == 2 {
+            assert!(result.unwrap().presenter_hold_cids.is_empty());
+        } else {
+            assert!(
+                result.is_err(),
+                "unrecognized acknowledgement must stop arming"
+            );
+        }
+        let flags: Vec<_> = handle
+            .written_reports()
+            .into_iter()
+            .filter(|report| report[2] == 2 && report[3] >> 4 == 3)
+            .map(|report| report[6])
+            .collect();
+        assert_eq!(flags, expected_flags);
+    }
+}
+
+#[tokio::test]
 async fn alternate_gesture_control_arming_respects_mode_and_capabilities() {
     for cid in [0x00d0u16, 0x00c3, 0x00d7] {
         for flags in [0x0120u16, 0x0020, 0x0100, 0] {

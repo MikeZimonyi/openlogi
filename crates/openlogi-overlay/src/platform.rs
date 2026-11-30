@@ -303,14 +303,6 @@ pub fn request_screen_capture_access() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn has_screen_capture_access() -> bool {
-    false
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn request_screen_capture_access() {}
-
 /// Hide the native cursor on the display containing `(x, y)`, returning the
 /// display id needed to balance the CoreGraphics hide count later.
 #[cfg(target_os = "macos")]
@@ -332,13 +324,6 @@ pub fn show_cursor(display_id: Option<u32>) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn hide_cursor_at(_x: f64, _y: f64) -> Option<u32> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn show_cursor(_display_id: Option<u32>) {}
 /// The part of `display` that windows may use — without the menu bar and the
 /// Dock — in the display's own top-left-origin points.
 ///

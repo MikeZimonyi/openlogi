@@ -663,9 +663,10 @@ fn presenter_types() {
                 spotlight_radius: 180,
                 magnifier_radius: 120,
                 magnification: 250,
+                timer_only: false,
             }),
         },
-        "09010201fb3930007d50066666336233300630306130666601174401b478fa",
+        "09010201fb3930007d50066666336233300630306130666601174401b478fa00",
     );
 }
 

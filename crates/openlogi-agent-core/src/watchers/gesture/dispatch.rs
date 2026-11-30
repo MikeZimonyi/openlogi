@@ -285,11 +285,7 @@ impl InputDispatcher {
                 }
             }
             CapturedInput::ButtonDown(button) => {
-                if self
-                    .outputs
-                    .actions
-                    .presenter_button_down(button, Some(key))
-                {
+                if self.outputs.actions.presenter_button_down(session, button) {
                     debug!(key, ?button, "presenter control consumed");
                     return;
                 }
@@ -321,7 +317,7 @@ impl InputDispatcher {
                 }
             }
             CapturedInput::ButtonUp(button) => {
-                if self.outputs.actions.presenter_button_up(button) {
+                if self.outputs.actions.presenter_button_up(session, button) {
                     return;
                 }
                 if self.end_gshift(session, button) {

@@ -855,6 +855,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_presenter_alert_encodes_its_configured_intensity() {
+        let _slot = CACHE_SLOT.lock().await;
+        let (raw, handle) = ScriptedRawHidChannel::with_dynamic_responder(|request| {
+            let mut response = vec![0; 20];
+            response[..4].copy_from_slice(&request[..4]);
+            response[0] = 0x11;
+            match (request[2], request[3] >> 4) {
+                (0, 1) => response[4] = 4,
+                (0, 0) if request[4..6] == [0x1a, 0x00] => response[4] = 7,
+                (7, 1) => {}
+                _ => panic!("unexpected presenter request: {request:02x?}"),
+            }
+            Some(response)
+        });
+        let shared = shared_channel(raw).await;
+        play_presenter_haptic_on(&shared, 73).await.unwrap();
+        let pulses = handle
+            .written_reports()
+            .into_iter()
+            .filter(|report| report[2] == 7 && report[3] >> 4 == 1)
+            .map(|report| [report[4], report[5], report[6]])
+            .collect::<Vec<_>>();
+        assert_eq!(pulses, [[6, 0xe8, 186]]);
+    }
+
+    #[tokio::test]
     async fn arming_sets_only_the_enable_bit() {
         let _slot = CACHE_SLOT.lock().await;
         // Disabled with power save on (Options+ sets byte 0 bit 1) and an

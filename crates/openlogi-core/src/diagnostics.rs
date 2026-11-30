@@ -680,6 +680,7 @@ mod tests {
                         haptic_feedback: false,
                         haptic_panel: false,
                         dpi_gestures: false,
+                        presenter_controls: false,
                         fn_lock: false,
                         os_layout: false,
                         report_rate: false,

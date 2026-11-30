@@ -1070,8 +1070,7 @@ fn timer_inspector(
                 .on_click(move |_, _, cx| {
                     AppState::apply(cx, |state| {
                         let mut settings = state.presenter_settings_for(mode_profile.as_deref());
-                        settings.timer_mode = mode;
-                        if mode == PresenterTimerMode::Countdown && settings.timer_seconds == 0 { settings.timer_seconds = 15 * 60; }
+                        settings.select_timer_mode(mode);
                         state.commit_presenter_settings_for(mode_profile.as_deref(), settings)
                     });
                     mode_view.update(cx, |_, cx| cx.notify());

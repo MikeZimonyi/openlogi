@@ -950,25 +950,26 @@ impl ActionDispatcher {
 
     /// Handle a Spotlight control whose meaning depends on another held button.
     /// Returns `true` when the presenter runtime consumed the down edge.
-    pub(crate) fn presenter_button_down(&self, button: ButtonId, device_key: Option<&str>) -> bool {
+    pub(crate) fn presenter_button_down(&self, session: &HidppSessionId, button: ButtonId) -> bool {
         match button {
             ButtonId::PresenterCursor => {
-                self.executor.prepare_presenter(device_key);
+                self.executor.prepare_presenter(Some(session.device_key()));
                 if self.executor.presenter.should_recenter() {
                     openlogi_inject::recenter_pointer();
                 }
-                self.executor.presenter.pointer_pressed();
+                self.executor.presenter.pointer_pressed(session);
                 true
             }
             ButtonId::PresenterHighlight => {
+                self.executor.prepare_presenter(Some(session.device_key()));
                 self.executor.presenter.cycle_forward();
                 true
             }
-            ButtonId::PresenterNext if self.executor.presenter.pointer_is_held() => {
+            ButtonId::PresenterNext if self.executor.presenter.pointer_is_held(session) => {
                 self.executor.presenter.cycle_forward();
                 true
             }
-            ButtonId::PresenterBack if self.executor.presenter.pointer_is_held() => {
+            ButtonId::PresenterBack if self.executor.presenter.pointer_is_held(session) => {
                 self.executor.presenter.cycle_backward();
                 true
             }
@@ -977,12 +978,12 @@ impl ActionDispatcher {
     }
 
     /// Finish a physical Spotlight pointer-button hold.
-    pub(crate) fn presenter_button_up(&self, button: ButtonId) -> bool {
+    pub(crate) fn presenter_button_up(&self, session: &HidppSessionId, button: ButtonId) -> bool {
         if button != ButtonId::PresenterCursor {
             return false;
         }
         let cursor = openlogi_hook::cursor_position().map(|position| (position.x, position.y));
-        self.executor.presenter.pointer_released(cursor);
+        self.executor.presenter.pointer_released(session, cursor);
         true
     }
 
@@ -1097,6 +1098,7 @@ impl ActionDispatcher {
 
     /// Cancel presses from a HID++ session that is stopping or has died.
     pub(crate) fn cancel_hidpp_session(&self, session: &HidppSessionId) {
+        self.executor.presenter.cancel_pointer(session);
         self.buttons.cancel_hidpp_session(session);
     }
 

@@ -242,12 +242,12 @@ fn presenter_task_for_button(button: ButtonId) -> Option<u16> {
         .map(|(task_id, _)| task_id)
 }
 
-/// Whether `button`'s meaning depends on pointer motion, so its control must be
-/// diverted with raw-XY reporting rather than as a plain button.
+/// Whether `button` requires raw XY. The pointer button can follow native
+/// movement when its diverted control reports only press and release.
 fn presenter_button_needs_raw_xy(button: ButtonId) -> bool {
     matches!(
         button,
-        ButtonId::PresenterCursor | ButtonId::PresenterNextHold | ButtonId::PresenterBackHold
+        ButtonId::PresenterNextHold | ButtonId::PresenterBackHold
     )
 }
 

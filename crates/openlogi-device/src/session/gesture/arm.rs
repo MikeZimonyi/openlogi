@@ -9,7 +9,7 @@ use std::sync::Arc;
 use hidpp::feature::{
     CreatableFeature as _, gestures2::Gestures2Feature, hires_wheel::HiResWheelFeature,
 };
-use hidpp::protocol::v20::Hidpp20Error;
+use hidpp::protocol::v20::{ErrorType, Hidpp20Error};
 use hidpp::{channel::HidppChannel, device::Device};
 use openlogi_core::binding::ButtonId;
 use tracing::{debug, info, warn};
@@ -414,7 +414,7 @@ pub(super) async fn arm_controls_into(
 ///
 /// The original Spotlight does not list its long-hold controls in the queryable
 /// table at all, so a button with no matching task falls back to the virtual
-/// hold CID — a write that simply fails on devices without one.
+/// hold CID. An explicit rejection leaves that optional control native.
 async fn arm_presenter_controls(
     rc: &ReprogControlsV4,
     controls: &[reprog_controls::CtrlIdInfo],
@@ -426,17 +426,19 @@ async fn arm_presenter_controls(
         if task_ids.is_empty() {
             continue;
         }
-        let raw_xy = presenter_button_needs_raw_xy(button);
+        let needs_raw_xy = presenter_button_needs_raw_xy(button);
         let mut found = false;
         for control in controls.iter().filter(|control| {
             task_ids.contains(&control.task_id)
                 && control.is_divertable()
-                && (!raw_xy || control.supports_raw_xy())
+                && (!needs_raw_xy || control.supports_raw_xy())
         }) {
             if armed.button_cids.iter().any(|(cid, _)| *cid == control.cid) {
                 continue;
             }
-            let divert = if raw_xy {
+            let divert = if control.supports_raw_xy()
+                && (needs_raw_xy || button == ButtonId::PresenterCursor)
+            {
                 PointerDivert::RawXy
             } else {
                 PointerDivert::Plain
@@ -457,12 +459,18 @@ async fn arm_presenter_controls(
                 raw_xy: Some(true),
                 ..Default::default()
             };
+            // A lost acknowledgement can follow a successful write. Keep the
+            // restore obligation unless firmware explicitly refused the CID.
+            armed.presenter_hold_cids.push(cid);
             match rc.set_cid_reporting_full(cid, change).await {
-                Ok(_) => {
-                    armed.presenter_hold_cids.push(cid);
-                    armed.button_cids.push((cid, button));
+                Ok(_) => armed.button_cids.push((cid, button)),
+                Err(Hidpp20Error::Feature(
+                    ErrorType::InvalidArgument | ErrorType::OutOfRange | ErrorType::Unsupported,
+                )) => {
+                    armed.presenter_hold_cids.pop();
+                    debug!(cid, %button, "presenter hold CID unavailable");
                 }
-                Err(error) => debug!(?error, cid, %button, "presenter hold CID unavailable"),
+                Err(error) => return Err(error.into()),
             }
         }
     }

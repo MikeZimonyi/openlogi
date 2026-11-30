@@ -224,6 +224,18 @@ impl PresenterSettings {
         }
     }
 
+    /// Apply an explicit timer choice without reinterpreting Off as a legacy countdown.
+    pub fn select_timer_mode(&mut self, mode: PresenterTimerMode) {
+        self.timer_mode = mode;
+        match mode {
+            PresenterTimerMode::Off => self.timer_seconds = 0,
+            PresenterTimerMode::Countdown if self.timer_seconds == 0 => {
+                self.timer_seconds = 15 * 60;
+            }
+            PresenterTimerMode::Countdown | PresenterTimerMode::CurrentTime => {}
+        }
+    }
+
     /// Return a complete, duplicate-free effect order. Hand-edited malformed
     /// arrays fall back to the same order Logitech presents in its UI.
     #[must_use]
@@ -292,7 +304,23 @@ impl Default for PresenterPointerSpeed {
 
 #[cfg(test)]
 mod tests {
-    use super::PresenterPointerSpeed;
+    use super::{PresenterPointerSpeed, PresenterSettings, PresenterTimerMode};
+
+    #[test]
+    fn explicitly_turning_off_a_legacy_countdown_stays_off() {
+        let mut settings = PresenterSettings {
+            timer_seconds: 120,
+            ..PresenterSettings::default()
+        };
+        assert_eq!(
+            settings.normalized_timer_mode(),
+            PresenterTimerMode::Countdown
+        );
+        settings.select_timer_mode(PresenterTimerMode::Off);
+        assert_eq!(settings.normalized_timer_mode(), PresenterTimerMode::Off);
+        settings.select_timer_mode(PresenterTimerMode::Countdown);
+        assert_eq!(settings.timer_seconds, 15 * 60);
+    }
 
     #[test]
     fn accepts_only_the_ten_firmware_levels() {

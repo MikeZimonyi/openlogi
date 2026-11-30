@@ -228,6 +228,13 @@ fn main() -> Result<()> {
                 });
                 }
                 OverlayEvent::Presenter(observed) => {
+                    if observed.overlay.is_some()
+                        && presenter_handles.is_empty()
+                        && let Err(error) = cx.update(windowing::connect).await
+                    {
+                        warn!(%error, "could not connect to the display for the presenter overlay");
+                        continue;
+                    }
                     cx.update(|cx| match observed.overlay {
                         Some(overlay) => {
                             if presenter_handles.is_empty() {
