@@ -380,7 +380,7 @@ impl DiagnosticsReport {
             let codename = d
                 .codename
                 .as_deref()
-                .map_or_else(Default::default, |c| format!(" (codename: {c})"));
+                .map_or_else(String::new, |c| format!(" (codename: {c})"));
             let _ = writeln!(
                 out,
                 "- {} — {}{codename}",
@@ -680,7 +680,6 @@ mod tests {
                         haptic_feedback: false,
                         haptic_panel: false,
                         dpi_gestures: false,
-                        presenter_controls: false,
                         fn_lock: false,
                         os_layout: false,
                         report_rate: false,
