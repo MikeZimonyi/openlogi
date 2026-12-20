@@ -577,6 +577,7 @@ async fn a_restore_owed_to_a_republished_channel_lands_and_rearms() {
         Arc::default(),
         device_access.clone(),
         ring,
+        watch::channel(Arc::new(crate::capture_plan::CapturePublication::default())).1,
     )
     .unwrap();
     let (events, mut event_rx) = mpsc::unbounded_channel();
